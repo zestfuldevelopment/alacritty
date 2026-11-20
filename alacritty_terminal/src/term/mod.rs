@@ -434,22 +434,10 @@ pub struct Term<T> {
     /// from another thread — see `take_apc_payloads`.
     graphics_events: Vec<GraphicsEvent>,
 
-    /// Unhandled OSCs since the last drain, oldest first.
-    ///
-    /// **zestful addition to upstream alacritty_terminal**, and a queue for
-    /// [`Self::graphics_events`]'s reason rather than a fresh one: `Term` is
-    /// filled on alacritty's event-loop thread behind a `FairMutex` and read
-    /// from another thread, so a callback would run under that lock on the
-    /// wrong thread. Drained by [`Term::take_unhandled_oscs`].
-    ///
-    /// Separate from `graphics_events` because the two share no ordering
-    /// question. That queue is one queue *because* an APC payload and a screen
-    /// erasure must be ordered against each other or the consumer cannot say
-    /// which image survived the clear. An unhandled OSC is ordered against
-    /// nothing here — the embedder's OSCs are independent of the graphics
-    /// layer's events, and folding them together would put a payload the
-    /// graphics consumer must skip into the queue it drains every frame.
-    unhandled_oscs: Vec<UnhandledOsc>,
+    /// Unhandled OSCs and opted-in title changes, in parser order. The
+    /// embedder drains the queue outside the parser thread.
+    osc_output: Vec<OscOutput>,
+    queue_osc_titles: bool,
 
     /// The embedder's colour scheme, light or dark, if it has said.
     ///
@@ -531,6 +519,13 @@ pub struct Term<T> {
 
     /// Config directly for the terminal.
     config: Config,
+}
+
+/// Output that an embedder can read in the order it was parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OscOutput {
+    Unhandled(UnhandledOsc),
+    TitleChanged(Option<String>),
 }
 
 /// Configuration options for the [`Term`].
@@ -656,7 +651,8 @@ impl<T> Term<T> {
             color_scheme: None,
             color_scheme_reports: false,
             sgr_pixel_mouse: false,
-            unhandled_oscs: Vec::new(),
+            osc_output: Vec::new(),
+            queue_osc_titles: false,
             is_focused: Default::default(),
             selection: Default::default(),
             title: Default::default(),
@@ -1353,13 +1349,29 @@ impl<T> Term<T> {
     /// the queue out, and releases it before deciding what any of it means.
     #[inline]
     pub fn take_unhandled_oscs(&mut self) -> Vec<UnhandledOsc> {
-        core::mem::take(&mut self.unhandled_oscs)
+        self.take_osc_output()
+            .into_iter()
+            .filter_map(|event| match event {
+                OscOutput::Unhandled(osc) => Some(osc),
+                OscOutput::TitleChanged(_) => None,
+            })
+            .collect()
+    }
+
+    /// Queue title changes alongside unhandled OSCs at their dispatch position.
+    pub fn queue_osc_titles(&mut self) {
+        self.queue_osc_titles = true;
+    }
+
+    /// Take the queued output in parser order.
+    pub fn take_osc_output(&mut self) -> Vec<OscOutput> {
+        core::mem::take(&mut self.osc_output)
     }
 
     /// Whether any unhandled OSC is waiting, without taking the queue.
     #[inline]
     pub fn has_unhandled_oscs(&self) -> bool {
-        !self.unhandled_oscs.is_empty()
+        self.osc_output.iter().any(|event| matches!(event, OscOutput::Unhandled(_)))
     }
 }
 
@@ -1409,8 +1421,10 @@ impl<T: EventListener> Handler for Term<T> {
                 + i64::from(self.grid.cursor.point.line.0),
             display_offset: self.grid.display_offset(),
         };
-        self.unhandled_oscs
-            .push(UnhandledOsc { params: params.iter().map(|p| p.to_vec()).collect(), anchor });
+        self.osc_output.push(OscOutput::Unhandled(UnhandledOsc {
+            params: params.iter().map(|p| p.to_vec()).collect(),
+            anchor,
+        }));
     }
 
     /// A character to be displayed.
@@ -2237,7 +2251,9 @@ impl<T: EventListener> Handler for Term<T> {
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
         self.tabs = TabStops::new(self.columns());
         self.title_stack = Vec::new();
-        self.title = None;
+        if self.title.take().is_some() && self.queue_osc_titles {
+            self.osc_output.push(OscOutput::TitleChanged(None));
+        }
         self.selection = None;
         self.vi_mode_cursor = Default::default();
         self.keyboard_mode_stack = Default::default();
@@ -2635,6 +2651,9 @@ impl<T: EventListener> Handler for Term<T> {
     fn set_title(&mut self, title: Option<String>) {
         trace!("Setting title to '{title:?}'");
 
+        if self.queue_osc_titles && self.title != title {
+            self.osc_output.push(OscOutput::TitleChanged(title.clone()));
+        }
         self.title.clone_from(&title);
 
         let title_event = match title {
@@ -4032,7 +4051,33 @@ mod tests {
         parser.advance(&mut term, b"\x1b]0;a title\x07");
 
         assert_eq!(term.title, Some("a title".to_owned()), "calibrate: OSC 0 was handled");
-        assert!(!term.has_unhandled_oscs(), "OSC 0 is vte's own; it must not also pass through");
+        assert!(!term.has_unhandled_oscs(), "OSC 0 is handled by vte");
+        assert!(term.take_osc_output().is_empty(), "title recording needs an opt-in");
+    }
+
+    #[test]
+    fn opted_in_titles_and_unhandled_oscs_share_parser_order() {
+        let size = TermSize::new(10, 5);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        term.queue_osc_titles();
+        let mut parser: ansi::Processor = ansi::Processor::new();
+
+        parser.advance(
+            &mut term,
+            b"\x1b]0;Waiting\x07\x1b]9;old\x07\x1b]2;Working\x1b\\\x1b]9;new\x07",
+        );
+
+        let events = term.take_osc_output();
+        let [OscOutput::TitleChanged(Some(waiting)), OscOutput::Unhandled(old),
+            OscOutput::TitleChanged(Some(working)), OscOutput::Unhandled(new)] = events.as_slice()
+        else {
+            panic!("wrong dispatch order: {events:?}");
+        };
+        assert_eq!(waiting, "Waiting");
+        assert_eq!(old.params, [b"9".to_vec(), b"old".to_vec()]);
+        assert_eq!(working, "Working");
+        assert_eq!(new.params, [b"9".to_vec(), b"new".to_vec()]);
+        assert!(term.take_osc_output().is_empty());
     }
 
     /// Several unhandled OSCs arrive in stream order, and text between them is
