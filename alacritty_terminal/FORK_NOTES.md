@@ -31,6 +31,10 @@ rest, in the order they landed:
 
 - **Primary DA answered with a parameter**, so real clients accept it.
 - **Unhandled OSCs queued** for the embedder to drain, anchored at dispatch.
+- **Ordered title changes** (ZT-1780) may be queued with unhandled OSCs.
+  The queue holds up to 128 entries between drains. It discards titles first
+  because the listener still delivers them. When only unhandled OSCs remain,
+  a new title is skipped and a new unhandled OSC replaces the oldest one.
 - **Growing the viewport leaves the scrollback alone.**
 - **A child exit that arrived before anyone registered interest** is still
   delivered.

@@ -1,5 +1,6 @@
 //! Exports the `Term` type which is a high-level API for the Grid.
 
+use std::collections::VecDeque;
 use std::ops::{Index, IndexMut, Range};
 use std::sync::Arc;
 use std::{cmp, mem, ptr, slice, str};
@@ -49,6 +50,9 @@ const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = TITLE_STACK_MAX_DEPTH;
 
 /// Default tab interval, corresponding to terminfo `it` value.
 const INITIAL_TABSTOPS: usize = 8;
+
+/// Maximum OSC output entries a pane can accumulate between host drains.
+const MAX_QUEUED_OSC_OUTPUTS: usize = 128;
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -436,7 +440,7 @@ pub struct Term<T> {
 
     /// Unhandled OSCs and opted-in title changes, in parser order. The
     /// embedder drains the queue outside the parser thread.
-    osc_output: Vec<OscOutput>,
+    osc_output: VecDeque<OscOutput>,
     queue_osc_titles: bool,
 
     /// The embedder's colour scheme, light or dark, if it has said.
@@ -651,7 +655,7 @@ impl<T> Term<T> {
             color_scheme: None,
             color_scheme_reports: false,
             sgr_pixel_mouse: false,
-            osc_output: Vec::new(),
+            osc_output: VecDeque::new(),
             queue_osc_titles: false,
             is_focused: Default::default(),
             selection: Default::default(),
@@ -1341,7 +1345,7 @@ impl<T> Term<T> {
         self.event_proxy.send_event(Event::PtyWrite(format!("\x1b[?997;{code}n")));
     }
 
-    /// Take every unhandled OSC since the last call, in stream order.
+    /// Take the retained unhandled OSCs in stream order.
     ///
     /// **zestful addition to upstream alacritty_terminal.** Draining rather
     /// than borrowing keeps the `FairMutex` held for the move alone, exactly as
@@ -1364,8 +1368,35 @@ impl<T> Term<T> {
     }
 
     /// Take the queued output in parser order.
+    ///
+    /// The queue holds at most 128 entries. At capacity, the oldest queued
+    /// title change is dropped first because titles have their own listener
+    /// delivery. If only unhandled OSCs are queued, an incoming title is
+    /// dropped, or an incoming unhandled OSC displaces the oldest one.
     pub fn take_osc_output(&mut self) -> Vec<OscOutput> {
-        core::mem::take(&mut self.osc_output)
+        mem::take(&mut self.osc_output).into()
+    }
+
+    /// The current title, including any change dropped from the OSC queue.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    fn push_osc_output(&mut self, output: OscOutput) {
+        if self.osc_output.len() == MAX_QUEUED_OSC_OUTPUTS {
+            let oldest_title = self
+                .osc_output
+                .iter()
+                .position(|event| matches!(event, OscOutput::TitleChanged(_)));
+            if let Some(index) = oldest_title {
+                self.osc_output.remove(index);
+            } else if matches!(output, OscOutput::TitleChanged(_)) {
+                return;
+            } else {
+                self.osc_output.pop_front();
+            }
+        }
+        self.osc_output.push_back(output);
     }
 
     /// Whether any unhandled OSC is waiting, without taking the queue.
@@ -1404,10 +1435,8 @@ impl<T: EventListener> Handler for Term<T> {
     /// about the session rather than about a cell, so unlike an APC payload
     /// there is no position here that stops existing after this call.
     ///
-    /// **Every unhandled OSC is queued, including ones `vte` will implement
-    /// later.** The alternative — filtering to a known set here — would put the
-    /// embedder's vocabulary in this fork and need a change here every time
-    /// that vocabulary grew.
+    /// Any unhandled OSC can enter the queue. The embedder chooses which
+    /// sequences to interpret and shares the queue limit across them.
     #[inline]
     fn osc_unhandled(&mut self, params: &[&[u8]]) {
         // The anchor is captured HERE and cannot be captured anywhere else --
@@ -1421,7 +1450,7 @@ impl<T: EventListener> Handler for Term<T> {
                 + i64::from(self.grid.cursor.point.line.0),
             display_offset: self.grid.display_offset(),
         };
-        self.osc_output.push(OscOutput::Unhandled(UnhandledOsc {
+        self.push_osc_output(OscOutput::Unhandled(UnhandledOsc {
             params: params.iter().map(|p| p.to_vec()).collect(),
             anchor,
         }));
@@ -2252,7 +2281,7 @@ impl<T: EventListener> Handler for Term<T> {
         self.tabs = TabStops::new(self.columns());
         self.title_stack = Vec::new();
         if self.title.take().is_some() && self.queue_osc_titles {
-            self.osc_output.push(OscOutput::TitleChanged(None));
+            self.push_osc_output(OscOutput::TitleChanged(None));
         }
         self.selection = None;
         self.vi_mode_cursor = Default::default();
@@ -2652,7 +2681,7 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Setting title to '{title:?}'");
 
         if self.queue_osc_titles && self.title != title {
-            self.osc_output.push(OscOutput::TitleChanged(title.clone()));
+            self.push_osc_output(OscOutput::TitleChanged(title.clone()));
         }
         self.title.clone_from(&title);
 
@@ -4077,6 +4106,54 @@ mod tests {
         assert_eq!(old.params, [b"9".to_vec(), b"old".to_vec()]);
         assert_eq!(working, "Working");
         assert_eq!(new.params, [b"9".to_vec(), b"new".to_vec()]);
+        assert!(term.take_osc_output().is_empty());
+    }
+
+    #[test]
+    fn osc_output_overflow_drops_titles_before_unhandled_oscs() {
+        let size = TermSize::new(10, 5);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        term.queue_osc_titles();
+        let mut parser: ansi::Processor = ansi::Processor::new();
+
+        parser.advance(&mut term, b"\x1b]9;oldest\x07\x1b]2;Waiting\x07");
+        for _ in 0..MAX_QUEUED_OSC_OUTPUTS - 2 {
+            parser.advance(&mut term, b"\x1b]9;middle\x07");
+        }
+        parser.advance(&mut term, b"\x1b]2;Working\x07");
+        assert!(matches!(
+            term.osc_output.back(),
+            Some(OscOutput::TitleChanged(Some(title))) if title == "Working"
+        ));
+
+        parser.advance(&mut term, b"\x1b]9;recent\x07\x1b]2;Later\x07");
+        assert_eq!(term.title(), Some("Later"));
+        parser.advance(&mut term, b"\x1bc");
+        assert_eq!(term.title(), None);
+        assert_eq!(term.osc_output.len(), MAX_QUEUED_OSC_OUTPUTS);
+        assert!(matches!(
+            term.osc_output.front(),
+            Some(OscOutput::Unhandled(osc)) if osc.params[1].as_slice() == b"oldest"
+        ));
+
+        parser.advance(&mut term, b"\x1b]9;newest\x07");
+        let events = term.take_osc_output();
+        let messages: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                OscOutput::Unhandled(osc) => osc.params[1].as_slice(),
+                OscOutput::TitleChanged(title) => panic!("queued title survived: {title:?}"),
+            })
+            .collect();
+        assert_eq!(messages.len(), MAX_QUEUED_OSC_OUTPUTS);
+        assert_eq!(
+            &messages[..MAX_QUEUED_OSC_OUTPUTS - 2],
+            &[b"middle".as_slice(); MAX_QUEUED_OSC_OUTPUTS - 2]
+        );
+        assert_eq!(
+            &messages[MAX_QUEUED_OSC_OUTPUTS - 2..],
+            &[b"recent".as_slice(), b"newest".as_slice()]
+        );
         assert!(term.take_osc_output().is_empty());
     }
 
