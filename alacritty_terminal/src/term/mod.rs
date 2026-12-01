@@ -544,6 +544,8 @@ pub enum ParserObservation<'a> {
     CellWrite { character: char, position: Point, at_right_margin: bool },
     /// An explicit line feed. Soft wrapping does not produce this event.
     LineFeed,
+    /// The erase-in-display operation and its original mode.
+    ClearScreen(ansi::ClearMode),
     /// RIS is about to reset the terminal.
     Reset,
 }
@@ -2235,6 +2237,9 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn clear_screen(&mut self, mode: ansi::ClearMode) {
         trace!("Clearing screen: {mode:?}");
+        if let Some(observer) = &mut self.parser_observer {
+            observer(ParserObservation::ClearScreen(mode));
+        }
         // zestful: the MODE is carried, never collapsed to "erased". The
         // graphics protocol clears images on ED 2 but not on ED 0 or ED 1, so a
         // consumer told only that the screen was erased cannot implement that
@@ -3127,13 +3132,17 @@ mod tests {
                     String::from_utf8(params[0].to_vec()).unwrap()
                 },
                 ParserObservation::LineFeed => "LF".into(),
+                ParserObservation::ClearScreen(mode) => format!("{mode:?}"),
                 ParserObservation::Reset => "RIS".into(),
             };
             events.lock().unwrap().push(description);
         });
         let mut parser: ansi::Processor = ansi::Processor::new();
-        parser.advance(&mut term, b"abcd\x1b]7501;test\x07e\r\n\x1bc");
-        assert_eq!(*observed.lock().unwrap(), ["a", "b", "c", "d", "7501", "e", "LF", "RIS"]);
+        parser.advance(&mut term, b"abcd\x1b]7501;test\x07e\r\n\x1b[2J\x1b[3J\x1bc");
+        assert_eq!(
+            *observed.lock().unwrap(),
+            ["a", "b", "c", "d", "7501", "e", "LF", "All", "Saved", "RIS"]
+        );
         assert_eq!(term.take_unhandled_oscs()[0].params[0], b"7501");
     }
 

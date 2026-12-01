@@ -37,8 +37,9 @@ rest, in the order they landed:
   queue in parser order. The embedder can check whether a title was lost
   before draining the batch.
 - **Parser observations** (ZT-1846) let an embedder correlate decoded cell
-  writes and explicit line feeds with unhandled OSC dispatch and RIS. The
-  callback is opt-in and receives only observations from the existing parser.
+  writes, explicit line feeds and erase-in-display operations with unhandled
+  OSC dispatch and RIS. The callback is opt-in and receives only observations
+  from the existing parser.
 - **Growing the viewport leaves the scrollback alone.**
 - **A child exit that arrived before anyone registered interest** is still
   delivered.
