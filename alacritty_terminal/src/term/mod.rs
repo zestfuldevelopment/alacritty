@@ -444,6 +444,7 @@ pub struct Term<T> {
     queue_osc_titles: bool,
     queued_title_count: usize,
     osc_output_lost_title: bool,
+    parser_observer: Option<Box<dyn FnMut(ParserObservation<'_>) + Send>>,
 
     /// The embedder's colour scheme, light or dark, if it has said.
     ///
@@ -532,6 +533,19 @@ pub struct Term<T> {
 pub enum OscOutput {
     Unhandled(UnhandledOsc),
     TitleChanged(Option<String>),
+}
+
+/// Read-only observations made synchronously in parser order.
+#[derive(Debug, Clone, Copy)]
+pub enum ParserObservation<'a> {
+    /// The same dispatch that queues an [`OscOutput::Unhandled`].
+    UnhandledOsc(&'a [&'a [u8]]),
+    /// A decoded character and the cell it was written to.
+    CellWrite { character: char, position: Point, at_right_margin: bool },
+    /// An explicit line feed. Soft wrapping does not produce this event.
+    LineFeed,
+    /// RIS is about to reset the terminal.
+    Reset,
 }
 
 /// Configuration options for the [`Term`].
@@ -661,6 +675,7 @@ impl<T> Term<T> {
             queue_osc_titles: false,
             queued_title_count: 0,
             osc_output_lost_title: false,
+            parser_observer: None,
             is_focused: Default::default(),
             selection: Default::default(),
             title: Default::default(),
@@ -1183,6 +1198,15 @@ impl<T> Term<T> {
         &self.colors
     }
 
+    /// Observe decoded parser operations without replacing their handlers.
+    /// The callback runs on the thread that advances the parser.
+    pub fn set_parser_observer(
+        &mut self,
+        observer: impl FnMut(ParserObservation<'_>) + Send + 'static,
+    ) {
+        self.parser_observer = Some(Box::new(observer));
+    }
+
     /// Insert a linebreak at the current cursor position.
     #[inline]
     fn wrapline(&mut self)
@@ -1198,7 +1222,7 @@ impl<T> Term<T> {
         self.grid.cursor_cell().flags.insert(Flags::WRAPLINE);
 
         if self.grid.cursor.point.line + 1 >= self.scroll_region.end {
-            self.linefeed();
+            self.advance_line();
         } else {
             self.damage_cursor();
             self.grid.cursor.point.line += 1;
@@ -1245,6 +1269,25 @@ impl<T> Term<T> {
         cursor_cell.bg = bg;
         cursor_cell.flags = flags;
         cursor_cell.extra = extra;
+
+        if let Some(observer) = &mut self.parser_observer {
+            let position = self.grid.cursor.point;
+            let at_right_margin = position.column.0 + 1 == self.grid.columns();
+            observer(ParserObservation::CellWrite { character: c, position, at_right_margin });
+        }
+    }
+
+    #[inline]
+    fn advance_line(&mut self) {
+        trace!("Linefeed");
+        let next = self.grid.cursor.point.line + 1;
+        if next == self.scroll_region.end {
+            self.scroll_up_relative(self.scroll_region.start, 1);
+        } else if next < self.screen_lines() {
+            self.damage_cursor();
+            self.grid.cursor.point.line += 1;
+            self.damage_cursor();
+        }
     }
 
     #[inline]
@@ -1465,6 +1508,9 @@ impl<T: EventListener> Handler for Term<T> {
             params: params.iter().map(|p| p.to_vec()).collect(),
             anchor,
         }));
+        if let Some(observer) = &mut self.parser_observer {
+            observer(ParserObservation::UnhandledOsc(params));
+        }
     }
 
     /// A character to be displayed.
@@ -1491,6 +1537,11 @@ impl<T: EventListener> Handler for Term<T> {
             }
 
             self.grid[line][column].push_zerowidth(c);
+            if let Some(observer) = &mut self.parser_observer {
+                let position = Point::new(line, column);
+                let at_right_margin = column.0 + 1 == self.grid.columns();
+                observer(ParserObservation::CellWrite { character: c, position, at_right_margin });
+            }
             return;
         }
 
@@ -1861,15 +1912,10 @@ impl<T: EventListener> Handler for Term<T> {
     /// Linefeed.
     #[inline]
     fn linefeed(&mut self) {
-        trace!("Linefeed");
-        let next = self.grid.cursor.point.line + 1;
-        if next == self.scroll_region.end {
-            self.scroll_up(1);
-        } else if next < self.screen_lines() {
-            self.damage_cursor();
-            self.grid.cursor.point.line += 1;
-            self.damage_cursor();
+        if let Some(observer) = &mut self.parser_observer {
+            observer(ParserObservation::LineFeed);
         }
+        self.advance_line();
     }
 
     /// Set current position as a tabstop.
@@ -2278,6 +2324,9 @@ impl<T: EventListener> Handler for Term<T> {
     /// Reset all important fields in the term struct.
     #[inline]
     fn reset_state(&mut self) {
+        if let Some(observer) = &mut self.parser_observer {
+            observer(ParserObservation::Reset);
+        }
         // zestful: RIS discards every image. Pushed BEFORE the reset so it is
         // ordered against any APC earlier in the same read.
         self.graphics_events.push(GraphicsEvent::Reset);
@@ -3063,6 +3112,29 @@ mod tests {
     fn drive(term: &mut Term<PtyRecorder>, bytes: &[u8]) {
         let mut parser: ansi::Processor = ansi::Processor::new();
         parser.advance(term, bytes);
+    }
+
+    #[test]
+    fn parser_observer_sees_writes_and_controls_in_order() {
+        let size = TermSize::new(2, 2);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events = observed.clone();
+        term.set_parser_observer(move |event| {
+            let description = match event {
+                ParserObservation::CellWrite { character, .. } => character.to_string(),
+                ParserObservation::UnhandledOsc(params) => {
+                    String::from_utf8(params[0].to_vec()).unwrap()
+                },
+                ParserObservation::LineFeed => "LF".into(),
+                ParserObservation::Reset => "RIS".into(),
+            };
+            events.lock().unwrap().push(description);
+        });
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        parser.advance(&mut term, b"abcd\x1b]7501;test\x07e\r\n\x1bc");
+        assert_eq!(*observed.lock().unwrap(), ["a", "b", "c", "d", "7501", "e", "LF", "RIS"]);
+        assert_eq!(term.take_unhandled_oscs()[0].params[0], b"7501");
     }
 
     /// `CSI ? 996 n` is answered from the scheme the embedder set, and not
