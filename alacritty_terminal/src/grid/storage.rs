@@ -113,6 +113,15 @@ impl<T> Storage<T> {
         }
     }
 
+    #[cfg(feature = "checkpoint")]
+    pub(crate) fn valid_checkpoint(&self, lines: usize, columns: usize, history: usize) -> bool {
+        self.zero == 0
+            && self.visible_lines == lines
+            && self.len == self.inner.len()
+            && (lines..=lines + history).contains(&self.len)
+            && self.inner.iter().all(|row| row.len() == columns && row.occ <= columns)
+    }
+
     /// Truncate the invisible elements from the raw buffer.
     #[inline]
     pub fn truncate(&mut self) {

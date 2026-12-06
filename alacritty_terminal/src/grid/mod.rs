@@ -31,6 +31,7 @@ pub trait GridCell: Sized {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "checkpoint", derive(serde::Serialize, serde::Deserialize))]
 pub struct Cursor<T> {
     /// The location of this cursor.
     pub point: Point,
@@ -53,6 +54,7 @@ pub struct Cursor<T> {
 }
 
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "checkpoint", derive(serde::Serialize, serde::Deserialize))]
 pub struct Charsets([StandardCharset; 4]);
 
 impl Index<CharsetIndex> for Charsets {
@@ -455,6 +457,21 @@ impl<T> Grid<T> {
     #[inline]
     pub fn truncate(&mut self) {
         self.raw.truncate();
+    }
+
+    #[cfg(feature = "checkpoint")]
+    pub(crate) fn valid_checkpoint(&self) -> bool {
+        let point_is_visible = |point: Point| {
+            (0..self.lines as i32).contains(&point.line.0) && point.column.0 < self.columns
+        };
+        self.lines > 0
+            && self.lines <= u16::MAX as usize
+            && (2..=u16::MAX as usize).contains(&self.columns)
+            && self.max_scroll_limit <= i32::MAX as usize - self.lines
+            && self.raw.valid_checkpoint(self.lines, self.columns, self.max_scroll_limit)
+            && self.display_offset <= self.history_size()
+            && point_is_visible(self.cursor.point)
+            && point_is_visible(self.saved_cursor.point)
     }
 
     /// Iterate over all cells in the grid starting at a specific point.

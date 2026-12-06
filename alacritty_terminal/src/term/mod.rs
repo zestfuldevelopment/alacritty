@@ -31,6 +31,11 @@ pub mod cell;
 pub mod color;
 pub mod search;
 
+#[cfg(feature = "checkpoint")]
+mod checkpoint;
+#[cfg(feature = "checkpoint")]
+pub use checkpoint::{CheckpointError, TermCheckpoint};
+
 /// Minimum number of columns.
 ///
 /// A minimum of 2 is necessary to hold fullwidth unicode characters.
@@ -2834,6 +2839,7 @@ const SGR_PIXEL_MOUSE: u16 = 1016;
 
 /// Whether the embedder draws light or dark (**zestful addition**).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "checkpoint", derive(serde::Serialize, serde::Deserialize))]
 pub enum ColorScheme {
     Dark,
     Light,

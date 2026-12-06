@@ -12,6 +12,7 @@ rust-version.workspace = true
 
 [features]
 default = ["serde"]
+checkpoint = ["serde"]
 serde = ["dep:serde", "bitflags/serde", "vte/serde"]
 
 [dependencies]

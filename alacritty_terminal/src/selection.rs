@@ -17,6 +17,7 @@ use crate::vte::ansi::CursorShape;
 
 /// A Point and side within that point.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "checkpoint", derive(serde::Serialize, serde::Deserialize))]
 struct Anchor {
     point: Point,
     side: Side,
@@ -90,6 +91,7 @@ impl SelectionRange {
 
 /// Different kinds of selection.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "checkpoint", derive(serde::Serialize, serde::Deserialize))]
 pub enum SelectionType {
     Simple,
     Block,
@@ -116,6 +118,7 @@ pub enum SelectionType {
 /// [`lines`]: enum.Selection.html#method.lines
 /// [`update`]: enum.Selection.html#method.update
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "checkpoint", derive(serde::Serialize, serde::Deserialize))]
 pub struct Selection {
     pub ty: SelectionType,
     region: Range<Anchor>,

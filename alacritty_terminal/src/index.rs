@@ -15,6 +15,7 @@ pub type Side = Direction;
 
 /// Horizontal direction.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "checkpoint", derive(serde::Serialize, serde::Deserialize))]
 pub enum Direction {
     Left,
     Right,
