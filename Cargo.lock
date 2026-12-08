@@ -2119,7 +2119,7 @@ dependencies = [
 [[package]]
 name = "vte"
 version = "0.15.0"
-source = "git+https://github.com/zestfuldevelopment/vte?rev=5585e1c0faa7bd3ea188df6ec78075e70aad88c1#5585e1c0faa7bd3ea188df6ec78075e70aad88c1"
+source = "git+https://github.com/zestfuldevelopment/vte?rev=1fc5aa64804e661301ddd489b2bdc14c1811dec3#1fc5aa64804e661301ddd489b2bdc14c1811dec3"
 dependencies = [
  "arrayvec",
  "bitflags 2.9.4",
