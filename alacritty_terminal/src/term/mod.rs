@@ -1467,7 +1467,81 @@ impl<T> Term<T> {
     }
 }
 
+/// The SGR parameters that reproduce `template`'s attributes, for a DECRQSS
+/// reply: always `0` first, then one entry per attribute in xterm's order,
+/// joined by `;`. Styled underlines and colours use colon sub-parameters
+/// (`4:3`, `38:2::r:g:b`), the form a program that sent them expects back.
+fn sgr_report(template: &Cell) -> String {
+    let mut sgr = vec![String::from("0")];
+    let flags = template.flags;
+    for (flag, code) in [
+        (Flags::BOLD, "1"),
+        (Flags::DIM, "2"),
+        (Flags::ITALIC, "3"),
+        (Flags::UNDERLINE, "4"),
+        (Flags::DOUBLE_UNDERLINE, "4:2"),
+        (Flags::UNDERCURL, "4:3"),
+        (Flags::DOTTED_UNDERLINE, "4:4"),
+        (Flags::DASHED_UNDERLINE, "4:5"),
+        (Flags::INVERSE, "7"),
+        (Flags::HIDDEN, "8"),
+        (Flags::STRIKEOUT, "9"),
+    ] {
+        if flags.contains(flag) {
+            sgr.push(code.into());
+        }
+    }
+    sgr.extend(color_report(template.fg, 30, 90, 38));
+    sgr.extend(color_report(template.bg, 40, 100, 48));
+    if let Some(color) = template.underline_color() {
+        sgr.extend(color_report(color, 58, 58, 58));
+    }
+    sgr.join(";")
+}
+
+/// One colour as an SGR parameter. `None` for the default colour, which `0`
+/// already restores. `base` and `bright` are the first codes of the 8 normal
+/// and 8 bright colours, and `extended` the 256-colour and RGB lead-in; the
+/// underline colour has no short codes, so it passes `58` for all three and
+/// takes the extended form.
+fn color_report(color: Color, base: usize, bright: usize, extended: usize) -> Option<String> {
+    let index = match color {
+        Color::Spec(Rgb { r, g, b }) => return Some(format!("{extended}:2::{r}:{g}:{b}")),
+        Color::Indexed(index) => index as usize,
+        Color::Named(named) => named as usize,
+    };
+    match index {
+        0..=7 if base != extended => Some((base + index).to_string()),
+        8..=15 if bright != extended => Some((bright + index - 8).to_string()),
+        0..=255 => Some(format!("{extended}:5:{index}")),
+        // Foreground, Background and the dim variants: the default colour.
+        _ => None,
+    }
+}
+
 impl<T: EventListener> Handler for Term<T> {
+    /// **zestful addition.** DECRQSS: report a setting's value.
+    ///
+    /// Only SGR (`m`) is reported, from the attributes the next printed cell
+    /// would get, as `DCS 1 $ r 0;<attrs> m ST`. Every other setting is
+    /// answered `DCS 0 $ r ST`, "not a valid request", which is xterm's answer
+    /// to one it does not know, so a program that asks gets a reply instead of
+    /// waiting out a timeout.
+    ///
+    /// The SGR report is what Neovim reads to decide whether to send styled
+    /// underlines: it sets `CSI 4:3 m`, asks, and enables undercurl and
+    /// underline colour only for a reply of `1$r4:3m` or `1$r0;4:3m` (ZT-1855).
+    fn request_status_string(&mut self, setting: &[u8]) {
+        let reply = match setting {
+            b"m" => format!("\x1bP1$r{}m\x1b\\", sgr_report(&self.grid.cursor.template)),
+            _ => {
+                debug!("Unsupported DECRQSS setting {:?}", String::from_utf8_lossy(setting));
+                String::from("\x1bP0$r\x1b\\")
+            },
+        };
+        self.event_proxy.send_event(Event::PtyWrite(reply));
+    }
+
     /// **zestful addition.** Queue an APC payload, with the cursor position it
     /// arrived at, for the embedder to drain.
     ///
@@ -3150,6 +3224,42 @@ mod tests {
             ["a", "b", "c", "d", "7501", "e", "LF", "All", "Saved", "RIS"]
         );
         assert_eq!(term.take_unhandled_oscs()[0].params[0], b"7501");
+    }
+
+    /// Neovim's undercurl probe, byte for byte, gets the reply Neovim matches
+    /// (`1$r0;4:3m`), and SGR state is reported in full: styles, the three
+    /// colour forms and the underline colour (zestful addition, ZT-1855).
+    #[test]
+    fn decrqss_reports_sgr_the_way_neovim_reads_it() {
+        let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let size = TermSize::new(10, 3);
+        let mut term = Term::new(Config::default(), &size, PtyRecorder(wrote.clone()));
+
+        drive(&mut term, b"\x1b[0m\x1b[4:3m\x1bP$qm\x1b\\");
+        drive(&mut term, b"\x1b[0m\x1bP$qm\x1b\\");
+        drive(&mut term, b"\x1b[1;3;4:5;7;31;102;58:2::1:2:3m\x1bP$qm\x1b\\");
+        drive(&mut term, b"\x1b[0;38:5:200;48:2::10:20:30;58:5:9m\x1bP$qm\x1b\\");
+        assert_eq!(
+            *wrote.borrow(),
+            vec![
+                "\x1bP1$r0;4:3m\x1b\\",
+                "\x1bP1$r0m\x1b\\",
+                "\x1bP1$r0;1;3;4:5;7;31;102;58:2::1:2:3m\x1b\\",
+                "\x1bP1$r0;38:5:200;48:2::10:20:30;58:5:9m\x1b\\",
+            ]
+        );
+    }
+
+    /// A setting the terminal does not report is answered as invalid, not
+    /// left for the program to time out on.
+    #[test]
+    fn decrqss_answers_an_unreported_setting_as_invalid() {
+        let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let size = TermSize::new(10, 3);
+        let mut term = Term::new(Config::default(), &size, PtyRecorder(wrote.clone()));
+
+        drive(&mut term, b"\x1bP$q q\x1b\\\x1bP$qr\x1b\\");
+        assert_eq!(*wrote.borrow(), vec!["\x1bP0$r\x1b\\", "\x1bP0$r\x1b\\"]);
     }
 
     /// `CSI ? 996 n` is answered from the scheme the embedder set, and not
