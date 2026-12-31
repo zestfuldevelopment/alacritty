@@ -109,6 +109,11 @@ pending and nothing retires this one.
   capturing the anchor and pushing an `Apc` event; `clear_screen`, `reset_state`
   and `Term::resize` push theirs.
 
+`Term::set_apc_hook` runs an embedder callback from `apc_dispatch`, after the
+payload is queued (ZT-2256). A kitty placement moves the cursor, and the text
+behind it in the same write must start from there, so the queue cannot wait
+for another thread.
+
 ### Why one queue and not several
 
 An image, an erase and a second image arrive in a single `read()` —

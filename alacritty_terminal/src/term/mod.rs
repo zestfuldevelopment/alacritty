@@ -450,6 +450,7 @@ pub struct Term<T> {
     queued_title_count: usize,
     osc_output_lost_title: bool,
     parser_observer: Option<Box<dyn FnMut(ParserObservation<'_>) + Send>>,
+    apc_hook: Option<ApcHook<T>>,
 
     /// The embedder's colour scheme, light or dark, if it has said.
     ///
@@ -554,6 +555,9 @@ pub enum ParserObservation<'a> {
     /// RIS is about to reset the terminal.
     Reset,
 }
+
+/// See [`Term::set_apc_hook`].
+type ApcHook<T> = Box<dyn FnMut(&mut Term<T>) + Send>;
 
 /// Configuration options for the [`Term`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -683,6 +687,7 @@ impl<T> Term<T> {
             queued_title_count: 0,
             osc_output_lost_title: false,
             parser_observer: None,
+            apc_hook: None,
             is_focused: Default::default(),
             selection: Default::default(),
             title: Default::default(),
@@ -1214,6 +1219,16 @@ impl<T> Term<T> {
         self.parser_observer = Some(Box::new(observer));
     }
 
+    /// **zestful addition.** Call `hook` as soon as each APC payload is queued,
+    /// before the parser reads the next byte.
+    ///
+    /// A kitty graphics command can move the cursor, and the text after it
+    /// must start from there. The embedder drains the queue in the hook and
+    /// moves the cursor. The hook runs on the thread that advances the parser.
+    pub fn set_apc_hook(&mut self, hook: impl FnMut(&mut Term<T>) + Send + 'static) {
+        self.apc_hook = Some(Box::new(hook));
+    }
+
     /// Insert a linebreak at the current cursor position.
     #[inline]
     fn wrapline(&mut self)
@@ -1558,6 +1573,12 @@ impl<T: EventListener> Handler for Term<T> {
             display_offset: self.grid.display_offset(),
         };
         self.graphics_events.push(GraphicsEvent::Apc { anchor, payload: bytes.to_vec() });
+
+        // Taken for the call, so the hook can borrow the whole terminal.
+        if let Some(mut hook) = self.apc_hook.take() {
+            hook(self);
+            self.apc_hook = Some(hook);
+        }
     }
 
     /// **zestful addition.** Queue an OSC `vte` does not implement, for the
@@ -4447,6 +4468,40 @@ mod tests {
         let drained = term.take_unhandled_oscs();
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].params, vec![b"133".to_vec(), b"D".to_vec(), b"0".to_vec()]);
+    }
+
+    #[test]
+    fn a_row_keeps_its_number_when_narrowing_adds_history_and_the_screen_grows() {
+        let mut term = Term::new(Config::default(), &TermSize::new(20, 4), VoidListener);
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        parser.advance(&mut term, b"aaaaaaaaaaaaaaaaaaaa\r\nbbbbbbbbbbbbbbbbbbbb\r\n");
+        term.resize(TermSize::new(6, 4));
+        parser.advance(&mut term, b"X");
+        let row_of_x = |term: &Term<VoidListener>| {
+            (0..term.screen_lines() as i32)
+                .find(|&line| term.grid()[Line(line)][Column(0)].c == 'X')
+                .expect("X is on screen")
+        };
+        let number = term.grid().scrolled_off() as i64 + i64::from(row_of_x(&term));
+
+        term.resize(TermSize::new(6, 12));
+
+        assert_eq!(term.grid().scrolled_off() as i64 + i64::from(row_of_x(&term)), number);
+    }
+
+    #[test]
+    fn apc_hook_runs_before_the_next_byte_is_read() {
+        let size = TermSize::new(10, 3);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        term.set_apc_hook(|term| {
+            assert_eq!(term.take_graphics_events().len(), 1);
+            term.move_forward(3);
+        });
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        parser.advance(&mut term, b"a\x1b_Gx\x1b\\b\x1b_Gy\x1b\\c");
+
+        let row: String = (0..10).map(|column| term.grid()[Line(0)][Column(column)].c).collect();
+        assert_eq!(row, "a   b   c ");
     }
 
     /// Text around a graphics command must still land on the grid: the APC is
