@@ -100,7 +100,7 @@ pending and nothing retires this one.
 - `pub struct ApcAnchor { point, absolute_line, display_offset }` — where an APC
   arrived in the grid.
 - `Grid::scrolled_off() -> u64` and a `scrolled_off` field, counting lines ever
-  scrolled off the top. Monotonic.
+  scrolled off the top, less those a taller screen pulled back.
 - `pub enum GraphicsEvent { Apc, ClearScreen, Reset, Resize }` — everything the
   graphics layer must know happened, **in stream order**.
 - `Term::graphics_events: Vec<GraphicsEvent>`,
@@ -155,6 +155,11 @@ room to keep them, so `scrolled_off + line` is a stable coordinate. It is
 exposed as an **absolute anchor rather than a counter to subtract**: the
 position can only be answered correctly at dispatch, so it is answered once,
 there. To locate the row later, subtract `Grid::scrolled_off()` as it is *then*.
+
+A height change keeps that coordinate. `Grid::grow_lines` calls `scroll_up` to
+undo the shift its new lines cause, which moves no text off the screen, so it is
+not counted; lines it pulls back out of the history are taken off the count. A
+width change that reflows text still moves rows without telling anyone.
 
 ### Three cases where an anchor does not mean what it looks like
 

@@ -59,11 +59,18 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         let from_history =
             if self.grow_keeps_history { 0 } else { min(history_size, lines_added) };
 
+        // zestful: `scroll_up` below only undoes the shift of the new lines, so no
+        // text leaves the screen by it and it must not count. Lines pulled from
+        // history come back on screen, so they are taken off the count.
+        let scrolled_off = self.scrolled_off.saturating_sub(from_history as u64);
+
         // Move existing lines up for every line that couldn't be pulled from history.
         if from_history != lines_added {
             let delta = lines_added - from_history;
             self.scroll_up(&(Line(0)..Line(target as i32)), delta);
         }
+
+        self.scrolled_off = scrolled_off;
 
         // Move cursor down for every line pulled from history.
         self.saved_cursor.point.line += from_history;

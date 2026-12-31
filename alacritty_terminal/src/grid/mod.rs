@@ -156,7 +156,7 @@ pub struct Grid<T> {
     /// updates this offset accordingly.
     display_offset: usize,
 
-    /// Total lines ever scrolled off the top of this grid. Monotonic.
+    /// Lines scrolled off the top of this grid, less those a resize pulled back.
     ///
     /// **zestful addition.** Unlike `history_size()`, which is
     /// `total_lines - screen_lines` and stops growing once the scrollback
@@ -165,8 +165,11 @@ pub struct Grid<T> {
     /// absolute row coordinate: `scrolled_off + line` names a row independently
     /// of how much has scrolled past since.
     ///
+    /// A taller screen can pull lines back out of the history. Those are taken
+    /// off the count again, so a row keeps its number through a height change.
+    ///
     /// **Never reset**, including by [`Grid::reset`] and therefore by RIS. That
-    /// is deliberate: monotonicity is the property that makes the coordinate
+    /// is deliberate: never reusing a row number is what makes the coordinate
     /// safe. A counter that returned to zero would start handing out row
     /// numbers it had used before, so an anchor taken before the reset could
     /// resolve to a *plausible* wrong row afterwards. Never reusing a value
@@ -495,7 +498,7 @@ impl<T> Grid<T> {
         GridIterator { grid: self, point: start, end }
     }
 
-    /// Total lines ever scrolled off the top of this grid. Monotonic.
+    /// Lines scrolled off the top of this grid, less those a resize pulled back.
     ///
     /// **zestful addition.** Convert a [`Line`] to a coordinate that survives
     /// later scrolling with `scrolled_off() as i64 + line.0 as i64`, and back

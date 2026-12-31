@@ -4640,6 +4640,65 @@ mod tests {
         assert_eq!(term.grid().scrolled_off(), before, "RIS must not rewind the counter");
     }
 
+    /// A row keeps its absolute position when the screen gets taller or
+    /// shorter: the anchor still names the row the text is on. A picture is
+    /// placed by its anchor, so a miscount here moves it off its text.
+    #[test]
+    fn an_anchor_still_names_its_row_after_a_height_change() {
+        let find = |term: &Term<VoidListener>| -> i64 {
+            let top = -(term.grid().history_size() as i32);
+            (top..term.screen_lines() as i32)
+                .find(|line| term.grid()[Line(*line)][Column(0)].c == '@')
+                .expect("the marked row is still in the grid")
+                .into()
+        };
+
+        // `before` rows come first, then the marked row, then `after` rows.
+        for (before, after) in [(1, 0), (1, 3), (9, 0), (9, 1), (3, 9), (30, 2)] {
+            for keeps_history in [false, true] {
+                for heights in [&[24][..], &[7], &[3], &[7, 5], &[3, 24], &[24, 4, 9]] {
+                    let config =
+                        Config { grow_keeps_history: keeps_history, ..Config::default() };
+                    let mut term = Term::new(config, &TermSize::new(20, 5), VoidListener);
+                    let mut parser: ansi::Processor = ansi::Processor::new();
+                    let text = format!(
+                        "{}@\x1b_Gi=1;IMG\x1b\\{}",
+                        "x\r\n".repeat(before),
+                        "\r\ny".repeat(after)
+                    );
+                    parser.advance(&mut term, text.as_bytes());
+                    let anchor = apc_anchors(&term.take_graphics_events())[0];
+
+                    for height in heights {
+                        term.resize(TermSize::new(20, *height));
+                        assert_eq!(
+                            anchor.absolute_line - term.grid().scrolled_off() as i64,
+                            find(&term),
+                            "{before} rows before, {after} after, resized through {heights:?} to \
+                             {height}, grow_keeps_history {keeps_history}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The screen that is not in front is resized too, and its anchors hold.
+    #[test]
+    fn an_anchor_on_the_main_screen_holds_through_a_resize_on_the_other_one() {
+        let mut term = Term::new(Config::default(), &TermSize::new(20, 5), VoidListener);
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        parser.advance(&mut term, b"start\r\n@\x1b_Gi=1;IMG\x1b\\\x1b[?1049h");
+        let anchor = apc_anchors(&term.take_graphics_events())[0];
+
+        term.resize(TermSize::new(20, 24));
+        parser.advance(&mut term, b"\x1b[?1049l");
+
+        let now = anchor.absolute_line - term.grid().scrolled_off() as i64;
+        assert_eq!(now, 1);
+        assert_eq!(term.grid()[Line(1)][Column(0)].c, '@');
+    }
+
     // ---- screen events -----------------------------------------------------
 
     /// The ERASE MODE must survive to the drain. The graphics protocol clears
