@@ -4471,6 +4471,25 @@ mod tests {
     }
 
     #[test]
+    fn a_row_keeps_its_number_when_narrowing_adds_history_and_the_screen_grows() {
+        let mut term = Term::new(Config::default(), &TermSize::new(20, 4), VoidListener);
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        parser.advance(&mut term, b"aaaaaaaaaaaaaaaaaaaa\r\nbbbbbbbbbbbbbbbbbbbb\r\n");
+        term.resize(TermSize::new(6, 4));
+        parser.advance(&mut term, b"X");
+        let row_of_x = |term: &Term<VoidListener>| {
+            (0..term.screen_lines() as i32)
+                .find(|&line| term.grid()[Line(line)][Column(0)].c == 'X')
+                .expect("X is on screen")
+        };
+        let number = term.grid().scrolled_off() as i64 + i64::from(row_of_x(&term));
+
+        term.resize(TermSize::new(6, 12));
+
+        assert_eq!(term.grid().scrolled_off() as i64 + i64::from(row_of_x(&term)), number);
+    }
+
+    #[test]
     fn apc_hook_runs_before_the_next_byte_is_read() {
         let size = TermSize::new(10, 3);
         let mut term = Term::new(Config::default(), &size, VoidListener);

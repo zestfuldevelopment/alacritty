@@ -167,6 +167,9 @@ pub struct Grid<T> {
     ///
     /// A taller screen can pull lines back out of the history. Those are taken
     /// off the count again, so a row keeps its number through a height change.
+    /// A narrower screen wraps lines into the history without counting them, so
+    /// pulling those back can take the count below zero. It wraps: read it as
+    /// `i64`.
     ///
     /// **Never reset**, including by [`Grid::reset`] and therefore by RIS. That
     /// is deliberate: never reusing a row number is what makes the coordinate
@@ -323,7 +326,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             // zestful: lines leave the screen here whether or not scrollback has
             // room for them, which is why this counts rotations and not history
             // growth.
-            self.scrolled_off += positions as u64;
+            self.scrolled_off = self.scrolled_off.wrapping_add(positions as u64);
 
             // Create scrollback for the new lines.
             self.increase_scroll_limit(positions);
