@@ -152,9 +152,8 @@ impl<T> Term<T> {
             || state.tabs.len() != columns
             || state.colors.len() != color::COUNT
             || state.title_stack.len() > TITLE_STACK_MAX_DEPTH
-            || state.scroll_region.start.0 < 0
-            || state.scroll_region.start >= state.scroll_region.end
-            || state.scroll_region.end.0 > lines as i32
+            || !(0..=lines as i32).contains(&state.scroll_region.start.0)
+            || !(0..=lines as i32).contains(&state.scroll_region.end.0)
             || !valid_vi_cursor
         {
             return Err(CheckpointError::InvalidState);
@@ -177,7 +176,13 @@ impl<T> Term<T> {
         self.active_charset = state.active_charset;
         self.tabs = TabStops { tabs: state.tabs };
         self.mode = mode;
-        self.scroll_region = state.scroll_region;
+        // Earlier versions could be left with an empty region, and wrote it
+        // into their checkpoints.
+        self.scroll_region = if state.scroll_region.is_empty() {
+            Line(0)..Line(lines as i32)
+        } else {
+            state.scroll_region
+        };
         let mut colors = Colors::default();
         for (index, color) in state.colors.into_iter().enumerate() {
             colors[index] = color;
@@ -251,6 +256,41 @@ mod tests {
         parser.advance(&mut term, b"\x1b[3J");
         assert_eq!(term.grid.history_size(), 0);
         assert!(!String::from_utf8(encode(&mut term)).unwrap().contains('☃'));
+    }
+
+    #[test]
+    fn a_scroll_region_starting_below_the_screen_is_ignored() {
+        let mut term = terminal();
+        let mut parser = Processor::<crate::vte::ansi::StdSyncHandler>::new();
+        parser.advance(&mut term, b"\x1b[2;3r\x1b[2;5H");
+        let cursor = term.grid.cursor.point;
+
+        parser.advance(&mut term, b"\x1b[4;9r");
+        assert_eq!(term.scroll_region, Line(1)..Line(3));
+        assert_eq!(term.grid.cursor.point, cursor);
+
+        // One which starts on the last row is cut to that row, as before.
+        parser.advance(&mut term, b"\x1b[3;9r");
+        assert_eq!(term.scroll_region, Line(2)..Line(3));
+    }
+
+    #[test]
+    fn an_empty_scroll_region_restores_as_the_full_screen() {
+        let mut term = terminal();
+        let mut incoming = term.checkpoint().unwrap();
+        incoming.scroll_region = Line(3)..Line(3);
+        term.restore_checkpoint(incoming).unwrap();
+        assert_eq!(term.scroll_region, Line(0)..Line(3));
+    }
+
+    #[test]
+    fn a_scroll_region_outside_the_screen_is_refused() {
+        let mut term = terminal();
+        for (start, end) in [(-1, 2), (0, 4), (4, 4), (0, -1)] {
+            let mut incoming = term.checkpoint().unwrap();
+            incoming.scroll_region = Line(start)..Line(end);
+            assert_eq!(term.restore_checkpoint(incoming), Err(CheckpointError::InvalidState));
+        }
     }
 
     #[test]
