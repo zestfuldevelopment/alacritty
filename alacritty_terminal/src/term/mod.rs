@@ -989,6 +989,16 @@ impl<T> Term<T> {
         self.mode ^= TermMode::ALT_SCREEN;
         self.selection = None;
         self.mark_fully_damaged();
+        self.run_apc_hook();
+    }
+
+    /// **zestful addition.** See [`Term::set_apc_hook`].
+    fn run_apc_hook(&mut self) {
+        // Taken for the call, so the hook can borrow the whole terminal.
+        if let Some(mut hook) = self.apc_hook.take() {
+            hook(self);
+            self.apc_hook = Some(hook);
+        }
     }
 
     /// Scroll screen down.
@@ -1219,12 +1229,14 @@ impl<T> Term<T> {
         self.parser_observer = Some(Box::new(observer));
     }
 
-    /// **zestful addition.** Call `hook` as soon as each APC payload is queued,
-    /// before the parser reads the next byte.
+    /// **zestful addition.** Call `hook` before the parser reads the next byte:
+    /// when an APC payload is queued, and after a screen switch, a reset (RIS)
+    /// or an erase of the whole screen (`ED 2`).
     ///
     /// A kitty graphics command can move the cursor, and the text after it
-    /// must start from there. The embedder drains the queue in the hook and
-    /// moves the cursor. The hook runs on the thread that advances the parser.
+    /// must start from there. The others change which pictures such a command
+    /// acts on. The embedder drains the queue in the hook. The hook runs on
+    /// the thread that advances the parser, and never inside itself.
     pub fn set_apc_hook(&mut self, hook: impl FnMut(&mut Term<T>) + Send + 'static) {
         self.apc_hook = Some(Box::new(hook));
     }
@@ -1574,11 +1586,7 @@ impl<T: EventListener> Handler for Term<T> {
         };
         self.graphics_events.push(GraphicsEvent::Apc { anchor, payload: bytes.to_vec() });
 
-        // Taken for the call, so the hook can borrow the whole terminal.
-        if let Some(mut hook) = self.apc_hook.take() {
-            hook(self);
-            self.apc_hook = Some(hook);
-        }
+        self.run_apc_hook();
     }
 
     /// **zestful addition.** Queue an OSC `vte` does not implement, for the
@@ -2411,6 +2419,11 @@ impl<T: EventListener> Handler for Term<T> {
         }
 
         self.mark_fully_damaged();
+
+        // The other modes leave pictures alone, and programs send them often.
+        if matches!(mode, ansi::ClearMode::All) {
+            self.run_apc_hook();
+        }
     }
 
     #[inline]
@@ -2461,6 +2474,7 @@ impl<T: EventListener> Handler for Term<T> {
 
         self.event_proxy.send_event(Event::CursorBlinkingChange);
         self.mark_fully_damaged();
+        self.run_apc_hook();
     }
 
     #[inline]
@@ -4502,6 +4516,37 @@ mod tests {
 
         let row: String = (0..10).map(|column| term.grid()[Line(0)][Column(column)].c).collect();
         assert_eq!(row, "a   b   c ");
+    }
+
+    #[test]
+    fn apc_hook_runs_after_each_switch_reset_and_full_erase() {
+        let size = TermSize::new(10, 3);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = std::sync::Arc::clone(&seen);
+        term.set_apc_hook(move |term| {
+            let alt = term.mode().contains(TermMode::ALT_SCREEN);
+            let first = term.grid()[Line(0)][Column(0)].c;
+            record.lock().unwrap().push((alt, first, term.take_graphics_events().len()));
+        });
+        let mut parser: ansi::Processor = ansi::Processor::new();
+        let mut run = |term: &mut Term<VoidListener>, bytes: &[u8]| {
+            parser.advance(term, bytes);
+            std::mem::take(&mut *seen.lock().unwrap())
+        };
+
+        // Each call comes once, with the change already made.
+        assert_eq!(run(&mut term, b"m\x1b[?1049h"), [(true, ' ', 0)]);
+        assert_eq!(run(&mut term, b"\x1b[Ha\x1b[?1049l"), [(false, 'm', 0)]);
+        assert_eq!(run(&mut term, b"\x1b[2J"), [(false, ' ', 1)]);
+        assert_eq!(run(&mut term, b"\x1b[?1049h\x1b[Ha"), [(true, ' ', 0)]);
+        assert_eq!(run(&mut term, b"\x1bc"), [(false, ' ', 1)]);
+
+        // Nothing changes on these: a switch to the screen already shown, the
+        // erases that leave pictures alone, and a resize.
+        assert_eq!(run(&mut term, b"\x1b[?1049l\x1b[J\x1b[1J\x1b[3J"), []);
+        term.resize(TermSize::new(8, 2));
+        assert_eq!(run(&mut term, b""), []);
     }
 
     /// Text around a graphics command must still land on the grid: the APC is
