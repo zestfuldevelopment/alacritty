@@ -41,6 +41,11 @@ rest, in the order they landed:
   OSC dispatch and RIS. The callback is opt-in and receives only observations
   from the existing parser.
 - **Growing the viewport leaves the scrollback alone.**
+- **A scroll region leaves the scroll position alone.** Upstream commit
+  `32edde84f`, not yet in a release this fork is based on: scrolling a region
+  that does not start on the first line, or deleting lines, no longer moves
+  `display_offset` past the history, which showed wrong rows or panicked when
+  the screen was read. Drop it when the base includes it.
 - **A child exit that arrived before anyone registered interest** is still
   delivered.
 - **Windows console handoff** (`tty/windows/handoff.rs`): wrap a console
