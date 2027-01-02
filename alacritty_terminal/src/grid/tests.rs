@@ -22,6 +22,21 @@ impl GridCell for usize {
     }
 }
 
+// A region that does not start on the first line adds no history, so scrolling it must not move
+// the display offset past what the history holds.
+#[test]
+fn scroll_up_in_region_keeps_display_offset() {
+    let mut grid = Grid::<usize>::new(5, 1, 100);
+    grid.scroll_up(&(Line(0)..Line(5)), 3);
+    grid.scroll_display(Scroll::Top);
+    assert_eq!(grid.display_offset(), 3);
+
+    grid.scroll_up(&(Line(1)..Line(5)), 2);
+
+    assert_eq!(grid.display_offset(), 3);
+    assert_eq!(grid.history_size(), 3);
+}
+
 // Scroll up moves lines upward.
 #[test]
 fn scroll_up() {
