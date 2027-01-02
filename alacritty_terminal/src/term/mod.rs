@@ -2794,7 +2794,9 @@ impl<T: EventListener> Handler for Term<T> {
         // Fallback to the last line as default.
         let bottom = bottom.unwrap_or_else(|| self.screen_lines());
 
-        if top >= bottom {
+        // A region which starts below the screen would be left empty by the
+        // clamping below, so it is ignored as a reversed one is.
+        if top >= bottom || top > self.screen_lines() {
             debug!("Invalid scrolling region: ({top};{bottom})");
             return;
         }
